@@ -145,28 +145,38 @@ def archive(data, source):
     atomic_bytes(target,path.read_bytes())
     return str(target)
 
-def verify_files(paths):
-    """Check saved bytes against BOTH indexes from a completed build."""
+def open_index():
+    """(manifest, body-index connection) from a completed build. Caller closes it."""
     manifest_path=VAULT/'index/manifest.json'
     generation=read_json(VAULT/'index/generation.json')
     if not generation.get('fts') or generation.get('manifest_sha256')!=digest(manifest_path.read_bytes()):
         raise ValueError('No complete matching JSON + full-text index generation; rebuild Cortex')
     manifest={x['path'].replace('\\','/'):x for x in read_json(manifest_path,[])}
-    hashes={}
-    con=sqlite3.connect((VAULT/'index/fts.db').as_uri()+'?mode=ro',uri=True)
+    return manifest,sqlite3.connect((VAULT/'index/fts.db').as_uri()+'?mode=ro',uri=True)
+
+def verify_files(paths, index=None):
+    """Check saved bytes against BOTH indexes from a completed build.
+
+    `index` is an open_index() result to reuse. `pending --stale` passes one:
+    reloading the manifest and reopening the database for each of 1,100+
+    receipts took longer than the MCP tool's 30-second timeout.
+    """
+    manifest,con=index or open_index()
+    hashes={}; root=VAULT.resolve()
     try:
         for rel in paths:
             path=(VAULT/rel).resolve()
-            if not path.is_relative_to(VAULT.resolve()) or not path.is_file():
+            if not path.is_relative_to(root) or not path.is_file():
                 raise ValueError(f'Not a file inside this vault: {rel}')
-            key=path.relative_to(VAULT.resolve()).as_posix()
+            key=path.relative_to(root).as_posix()
             value=digest(path.read_bytes()); entry=manifest.get(key)
             if not entry or entry.get('sha256')!=value:
                 raise ValueError(f'File is not current in manifest: {key}')
             row=con.execute('SELECT sha256 FROM note_meta WHERE path=?',(entry['path'],)).fetchone()
             if not row or row[0]!=value: raise ValueError(f'File is not current in body index: {key}')
             hashes[key]=value
-    finally: con.close()
+    finally:
+        if not index: con.close()
     return hashes
 
 def receipt_valid(request):
@@ -183,7 +193,7 @@ def receipt_valid(request):
     if receipt.get('kind')=='no-change': return bool(receipt.get('reason'))
     return receipt.get('kind')=='saved' and bool(receipt.get('files'))
 
-def receipt_state(request):
+def receipt_state(request, index=None):
     """Vault integrity behind a saved receipt, never this turn's status.
 
     current      the acknowledged bytes are on disk and in both indexes
@@ -204,7 +214,7 @@ def receipt_state(request):
     files=receipt.get('files') or {}
     # One call: it answers both "is the receipt still current" and, below,
     # "has the index caught up with whatever is on disk now".
-    try: indexed=verify_files(list(files))
+    try: indexed=verify_files(list(files),index)
     except (OSError,ValueError,KeyError,sqlite3.Error): indexed=None
     if indexed==files: return 'current'
     on_disk={}
@@ -332,14 +342,20 @@ def main():
     if args.command=='acknowledge':
         print(json.dumps(acknowledge(args.token,args.files,args.no_change),ensure_ascii=True))
     else:
+        index=None
+        if args.stale:
+            # A broken index leaves this None; each receipt then reports it itself.
+            try: index=open_index()
+            except (OSError,ValueError,KeyError,sqlite3.Error): pass
         for p in sorted(state_dir().glob('*.json')):
             r=read_json(p)
             if not r.get('token'): continue
             if receipt_valid(r):
-                status=receipt_state(r) if args.stale else 'current'
+                status=receipt_state(r,index) if args.stale else 'current'
                 if status=='current': continue  # acknowledged; nothing owed
             else: status='unverified'
             print(json.dumps({'status':status,
                               **{k:r.get(k) for k in ('token','source','session_id','turn','started_at')}}))
+        if index: index[1].close()
 
 if __name__=='__main__': main()
