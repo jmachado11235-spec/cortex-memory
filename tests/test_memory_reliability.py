@@ -171,6 +171,19 @@ class SaveReliability(unittest.TestCase):
         self.assertIn('unreadable',out.getvalue())
         self.assertIn(request['token'],out.getvalue())
 
+    def test_pending_stale_reads_each_file_once(self):
+        """Hundreds of receipts name the same few files. Hashing them again for
+        every receipt timed out a 30-second caller when the disk cache was cold."""
+        request,f=self.acknowledged()
+        f.write_text('edited and reindexed',encoding='utf-8'); self.reindex('saved.md')
+        index=c.open_index(); reads=[]; real=Path.read_bytes
+        def counting(p): reads.append(p.name); return real(p)
+        try:
+            with patch.object(Path,'read_bytes',counting):
+                for _ in range(3): self.assertEqual(c.receipt_state(request,index),'changed')
+        finally: index[1].close()
+        self.assertEqual(reads.count('saved.md'),1)
+
     def test_receipt_needs_a_verification_stamp_from_acknowledge(self):
         self.assertFalse(c.receipt_valid({'receipt':{'kind':'saved','files':{'a.md':'x'}}}))
         self.assertFalse(c.receipt_valid({'receipt':{'kind':'no-change'}}))

@@ -145,23 +145,33 @@ def archive(data, source):
     atomic_bytes(target,path.read_bytes())
     return str(target)
 
+def file_digest(rel, seen):
+    """sha256 of a vault file, read at most once per `seen` cache."""
+    if rel not in seen: seen[rel]=digest((VAULT/rel).read_bytes())
+    return seen[rel]
+
 def open_index():
-    """(manifest, body-index connection) from a completed build. Caller closes it."""
+    """(manifest, body-index connection, file-hash cache) from a completed build.
+
+    Caller closes the connection. The cache lives only as long as this tuple, so
+    it must not outlive one report: a later edit would be read as the old bytes.
+    """
     manifest_path=VAULT/'index/manifest.json'
     generation=read_json(VAULT/'index/generation.json')
     if not generation.get('fts') or generation.get('manifest_sha256')!=digest(manifest_path.read_bytes()):
         raise ValueError('No complete matching JSON + full-text index generation; rebuild Cortex')
     manifest={x['path'].replace('\\','/'):x for x in read_json(manifest_path,[])}
-    return manifest,sqlite3.connect((VAULT/'index/fts.db').as_uri()+'?mode=ro',uri=True)
+    return manifest,sqlite3.connect((VAULT/'index/fts.db').as_uri()+'?mode=ro',uri=True),{}
 
 def verify_files(paths, index=None):
     """Check saved bytes against BOTH indexes from a completed build.
 
     `index` is an open_index() result to reuse. `pending --stale` passes one:
     reloading the manifest and reopening the database for each of 1,100+
-    receipts took longer than the MCP tool's 30-second timeout.
+    receipts took longer than the MCP tool's 30-second timeout. Its cache also
+    keeps a file named by hundreds of receipts from being hashed hundreds of times.
     """
-    manifest,con=index or open_index()
+    manifest,con,seen=index or open_index()
     hashes={}; root=VAULT.resolve()
     try:
         for rel in paths:
@@ -169,7 +179,7 @@ def verify_files(paths, index=None):
             if not path.is_relative_to(root) or not path.is_file():
                 raise ValueError(f'Not a file inside this vault: {rel}')
             key=path.relative_to(root).as_posix()
-            value=digest(path.read_bytes()); entry=manifest.get(key)
+            value=file_digest(key,seen); entry=manifest.get(key)
             if not entry or entry.get('sha256')!=value:
                 raise ValueError(f'File is not current in manifest: {key}')
             row=con.execute('SELECT sha256 FROM note_meta WHERE path=?',(entry['path'],)).fetchone()
@@ -217,11 +227,11 @@ def receipt_state(request, index=None):
     try: indexed=verify_files(list(files),index)
     except (OSError,ValueError,KeyError,sqlite3.Error): indexed=None
     if indexed==files: return 'current'
-    on_disk={}
+    on_disk={}; seen=index[2] if index else {}
     for rel in files:
         # No separate is_file() stat: on Windows it returns False for a file it
         # merely cannot stat, which would report a locked file as deleted.
-        try: on_disk[rel]=digest((VAULT/rel).read_bytes())
+        try: on_disk[rel]=file_digest(rel,seen)
         except FileNotFoundError: return 'missing'
         except OSError: return 'unreadable'
     if on_disk==files: return 'unindexed'
